@@ -151,6 +151,30 @@ local function run_build_server_config(scheme, cwd, on_exit)
   vim.fn.jobstart(args, {
     cwd = cwd,
     on_exit = function(_, code)
+      if code == 0 then
+        -- xcode-build-server config may resolve build_root from Xcode's global
+        -- DerivedData instead of honoring --build_root. Patch the JSON to always
+        -- point at the local .nvim/DerivedData so sourcekit-lsp finds the index.
+        local bsj = cwd .. "/buildServer.json"
+        local f = io.open(bsj, "r")
+        if f then
+          local content = f:read("*a")
+          f:close()
+          local ok, data = pcall(vim.json.decode, content)
+          if ok and data then
+            local expected = cwd .. "/.nvim/DerivedData"
+            if data.build_root ~= expected then
+              data.build_root = expected
+              local out = io.open(bsj, "w")
+              if out then
+                out:write(vim.json.encode(data))
+                out:close()
+              end
+            end
+          end
+        end
+        require("xcodebuild.integrations.lsp").restart_sourcekit_lsp()
+      end
       if bss_progress_handle then
         bss_progress_handle.message = code == 0 and "Done" or "Failed"
         bss_progress_handle:finish()
@@ -174,8 +198,9 @@ return {
     },
     config = function()
       -- Patch vim.fn.jobstart to inject -derivedDataPath into every xcodebuild call.
-      -- This covers build, test, and get_build_settings in one place.
+      -- This covers build, test, get_build_settings, and showdestinations/showBuildSettings.
       local orig_jobstart = vim.fn.jobstart
+      -- Named subcommands that accept -derivedDataPath
       local DERIVEDDATA_SUBCOMMANDS = {
         build = true,
         test = true,
@@ -185,10 +210,11 @@ return {
       }
       vim.fn.jobstart = function(cmd, opts)
         if type(cmd) == "table" and cmd[1] == "xcodebuild" and not vim.tbl_contains(cmd, "-derivedDataPath") then
-          -- Only inject -derivedDataPath for subcommands that support it
+          local derived = vim.fn.getcwd() .. "/.nvim/DerivedData"
           local subcommand = cmd[2]
-          if subcommand and DERIVEDDATA_SUBCOMMANDS[subcommand] then
-            local derived = vim.fn.getcwd() .. "/.nvim/DerivedData"
+          local has_flag = vim.tbl_contains(cmd, "-showdestinations")
+            or vim.tbl_contains(cmd, "-showBuildSettings")
+          if (subcommand and DERIVEDDATA_SUBCOMMANDS[subcommand]) or has_flag then
             cmd = vim.list_extend(vim.deepcopy(cmd), { "-derivedDataPath", derived })
           end
         end
@@ -225,6 +251,9 @@ return {
         integrations = {
           pymobiledevice = {
             enabled = true,
+          },
+          xcode_build_server = {
+            enabled = false,
           },
         },
         code_coverage = {
@@ -268,9 +297,22 @@ return {
       vim.api.nvim_create_autocmd("User", {
         pattern = "XcodebuildProjectSettingsUpdated",
         callback = function()
-          local scheme = require("xcodebuild.project.config").settings.scheme
+          local settings = require("xcodebuild.project.config").settings
+          local scheme = settings.scheme
           if not scheme then return end
-          run_build_server_config(scheme, vim.fn.getcwd())
+
+          -- Pre-populate buildDir with the local .nvim/DerivedData path so that
+          -- device selection and package resolution work on first setup, before
+          -- any build has been run (get_build_settings returns the global default
+          -- path, which may not exist yet; we always want the local one).
+          local cwd = vim.fn.getcwd()
+          local expected_build_dir = cwd .. "/.nvim/DerivedData/Build/Products"
+          if settings.buildDir ~= expected_build_dir then
+            settings.buildDir = expected_build_dir
+            require("xcodebuild.project.config").save_settings()
+          end
+
+          run_build_server_config(scheme, cwd)
         end,
       })
 
