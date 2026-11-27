@@ -41,7 +41,7 @@ vim.keymap.set("n", "<leader>fD", function()
   })
 end, { desc = "Find in current dir (literal)" })
 
-vim.keymap.set("n", "<leader>ft", function()
+vim.keymap.set("n", "<leader>fT", function()
   vim.ui.input({ prompt = "File type (e.g. swift, ts, lua): " }, function(ft)
     if not ft or ft == "" then return end
     require("telescope.builtin").live_grep({

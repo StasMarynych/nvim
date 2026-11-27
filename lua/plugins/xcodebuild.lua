@@ -261,6 +261,7 @@ return {
         },
         commands = {},
         logs = {
+          auto_open_on_failed_build = false,
           notify = function(message, severity)
             local fidget = require("fidget")
             if progress_handle then
