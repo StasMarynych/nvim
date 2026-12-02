@@ -185,6 +185,81 @@ local function run_build_server_config(scheme, cwd, on_exit)
   })
 end
 
+-- setup_project.sh regenerates the .xcodeproj (xcodegen) for another brand, but
+-- xcodebuild.nvim keeps scheme/productName/bundleId/appPath cached in
+-- .nvim/xcodebuild/settings.json and only refreshes them on project/scheme
+-- selection. Track project.pbxproj mtime and refresh before building when it changes.
+local function pbxproj_mtime(settings)
+  local xcodeproj = settings.xcodeproj or settings.projectFile
+  if not xcodeproj or not xcodeproj:match("%.xcodeproj$") then
+    return nil
+  end
+  local stat = (vim.uv or vim.loop).fs_stat(xcodeproj .. "/project.pbxproj")
+  return stat and stat.mtime.sec or nil
+end
+
+local function ensure_fresh_settings(orig_select_scheme, next_action)
+  local projectConfig = require("xcodebuild.project.config")
+  local settings = projectConfig.settings
+  local mtime = pbxproj_mtime(settings)
+
+  if not mtime or settings.pbxprojMtime == mtime then
+    return next_action()
+  end
+
+  require("xcodebuild.core.xcode").find_schemes(settings.xcodeproj, nil, function(schemes)
+    local exists = vim.iter(schemes):any(function(s)
+      return s.name == settings.scheme
+    end)
+
+    vim.schedule(function()
+      if not exists then
+        vim.notify(
+          "xcodebuild: project was regenerated and scheme '" .. tostring(settings.scheme) .. "' is gone. Pick a scheme.",
+          vim.log.levels.WARN
+        )
+        orig_select_scheme(next_action)
+        return
+      end
+
+      vim.notify("xcodebuild: project was regenerated, refreshing build settings…", vim.log.levels.INFO)
+      projectConfig.update_settings({}, function()
+        require("xcodebuild.broadcasting.events").project_settings_updated(projectConfig.settings)
+        next_action()
+      end)
+    end)
+  end)
+end
+
+local function wrap_actions_with_refresh()
+  local actions = require("xcodebuild.actions")
+  local orig_select_scheme = actions.select_scheme
+  local names = {
+    "build",
+    "build_and_run",
+    "run",
+    "clean_build",
+    "build_for_testing",
+    "run_tests",
+    "run_target_tests",
+    "run_class_tests",
+    "run_nearest_test",
+    "run_selected_tests",
+    "run_failing_tests",
+  }
+  for _, name in ipairs(names) do
+    local orig = actions[name]
+    if type(orig) == "function" then
+      actions[name] = function(...)
+        local args = { ... }
+        ensure_fresh_settings(orig_select_scheme, function()
+          orig(unpack(args))
+        end)
+      end
+    end
+  end
+end
+
 return {
   {
     "wojciech-kulik/xcodebuild.nvim",
@@ -243,6 +318,9 @@ return {
         local ok, err = pcall(orig_get_build_settings, platform, projectFile, scheme, xcodeprojPath, wrapped_callback)
         if not ok then error(err) end
       end
+
+      -- Must run before setup(): user commands capture the action functions at creation.
+      wrap_actions_with_refresh()
 
       require("xcodebuild").setup({
         restore_on_start = true,
@@ -308,8 +386,10 @@ return {
           -- path, which may not exist yet; we always want the local one).
           local cwd = vim.fn.getcwd()
           local expected_build_dir = cwd .. "/.nvim/DerivedData/Build/Products"
-          if settings.buildDir ~= expected_build_dir then
+          local mtime = pbxproj_mtime(settings)
+          if settings.buildDir ~= expected_build_dir or settings.pbxprojMtime ~= mtime then
             settings.buildDir = expected_build_dir
+            settings.pbxprojMtime = mtime
             require("xcodebuild.project.config").save_settings()
           end
 
