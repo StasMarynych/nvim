@@ -185,10 +185,15 @@ local function run_build_server_config(scheme, cwd, on_exit)
   })
 end
 
--- setup_project.sh regenerates the .xcodeproj (xcodegen) for another brand, but
--- xcodebuild.nvim keeps scheme/productName/bundleId/appPath cached in
--- .nvim/xcodebuild/settings.json and only refreshes them on project/scheme
--- selection. Track project.pbxproj mtime and refresh before building when it changes.
+-- xcodebuild.nvim caches productName/bundleId/appPath in .nvim/xcodebuild/settings.json
+-- and refreshes them only on project/scheme selection, in a ~30 s background job that
+-- build/run do not wait for (and that can fail silently). After setup_project.sh switches
+-- the brand, builds then install the previous brand's .app. Stamp the cache with the
+-- scheme, platform and project.pbxproj mtime it was computed for, and before any
+-- build/run/test wait for a running refresh or start one if the stamp does not match.
+local REFRESH_TIMEOUT_MS = 180000
+local refresh_in_flight = false
+
 local function pbxproj_mtime(settings)
   local xcodeproj = settings.xcodeproj or settings.projectFile
   if not xcodeproj or not xcodeproj:match("%.xcodeproj$") then
@@ -198,13 +203,85 @@ local function pbxproj_mtime(settings)
   return stat and stat.mtime.sec or nil
 end
 
-local function ensure_fresh_settings(orig_select_scheme, next_action)
+local function settings_are_stale(settings)
+  local mtime = pbxproj_mtime(settings)
+  if not mtime then
+    return false
+  end
+  return settings.pbxprojMtime ~= mtime
+    or settings.settingsScheme ~= settings.scheme
+    or settings.settingsPlatform ~= settings.platform
+end
+
+local function wrap_update_settings()
+  local projectConfig = require("xcodebuild.project.config")
+  local orig = projectConfig.update_settings
+
+  projectConfig.update_settings = function(opts, callback)
+    local settings = projectConfig.settings
+    local scheme, platform = settings.scheme, settings.platform
+    local mtime = pbxproj_mtime(settings)
+    refresh_in_flight = true
+
+    orig(opts, function(...)
+      refresh_in_flight = false
+      local s = projectConfig.settings
+      local fetched = not (opts and opts.skipIfSamePlatform)
+      if fetched and s.scheme == scheme and s.platform == platform and s.productName then
+        s.pbxprojMtime = mtime
+        s.settingsScheme = scheme
+        s.settingsPlatform = platform
+        projectConfig.save_settings()
+      end
+      if callback then
+        callback(...)
+      end
+    end)
+  end
+end
+
+local function wait_for_refresh(on_done, on_timeout)
+  local timer = (vim.uv or vim.loop).new_timer()
+  local waited = 0
+  timer:start(300, 300, vim.schedule_wrap(function()
+    waited = waited + 300
+    if not refresh_in_flight then
+      timer:stop()
+      timer:close()
+      on_done()
+    elseif waited >= REFRESH_TIMEOUT_MS then
+      timer:stop()
+      timer:close()
+      refresh_in_flight = false
+      on_timeout()
+    end
+  end))
+end
+
+local function ensure_fresh_settings(orig_select_scheme, next_action, attempt)
+  attempt = attempt or 1
   local projectConfig = require("xcodebuild.project.config")
   local settings = projectConfig.settings
-  local mtime = pbxproj_mtime(settings)
 
-  if not mtime or settings.pbxprojMtime == mtime then
+  local function abort(msg)
+    vim.notify("xcodebuild: " .. msg .. " Not building to avoid installing the wrong app.", vim.log.levels.ERROR)
+  end
+
+  if refresh_in_flight then
+    vim.notify("xcodebuild: waiting for build settings refresh…", vim.log.levels.INFO)
+    return wait_for_refresh(function()
+      ensure_fresh_settings(orig_select_scheme, next_action, attempt)
+    end, function()
+      abort("build settings refresh timed out.")
+    end)
+  end
+
+  if not settings_are_stale(settings) then
     return next_action()
+  end
+
+  if attempt > 1 then
+    return abort("could not refresh build settings for '" .. tostring(settings.scheme) .. "'.")
   end
 
   require("xcodebuild.core.xcode").find_schemes(settings.xcodeproj, nil, function(schemes)
@@ -215,23 +292,30 @@ local function ensure_fresh_settings(orig_select_scheme, next_action)
     vim.schedule(function()
       if not exists then
         vim.notify(
-          "xcodebuild: project was regenerated and scheme '" .. tostring(settings.scheme) .. "' is gone. Pick a scheme.",
+          "xcodebuild: scheme '" .. tostring(settings.scheme) .. "' no longer exists. Pick a scheme.",
           vim.log.levels.WARN
         )
-        orig_select_scheme(next_action)
+        orig_select_scheme(function()
+          ensure_fresh_settings(orig_select_scheme, next_action, attempt + 1)
+        end)
         return
       end
 
-      vim.notify("xcodebuild: project was regenerated, refreshing build settings…", vim.log.levels.INFO)
+      vim.notify("xcodebuild: refreshing build settings for '" .. settings.scheme .. "'…", vim.log.levels.INFO)
       projectConfig.update_settings({}, function()
         require("xcodebuild.broadcasting.events").project_settings_updated(projectConfig.settings)
-        next_action()
+      end)
+      wait_for_refresh(function()
+        ensure_fresh_settings(orig_select_scheme, next_action, attempt + 1)
+      end, function()
+        abort("build settings refresh timed out.")
       end)
     end)
   end)
 end
 
 local function wrap_actions_with_refresh()
+  wrap_update_settings()
   local actions = require("xcodebuild.actions")
   local orig_select_scheme = actions.select_scheme
   local names = {
@@ -386,10 +470,8 @@ return {
           -- path, which may not exist yet; we always want the local one).
           local cwd = vim.fn.getcwd()
           local expected_build_dir = cwd .. "/.nvim/DerivedData/Build/Products"
-          local mtime = pbxproj_mtime(settings)
-          if settings.buildDir ~= expected_build_dir or settings.pbxprojMtime ~= mtime then
+          if settings.buildDir ~= expected_build_dir then
             settings.buildDir = expected_build_dir
-            settings.pbxprojMtime = mtime
             require("xcodebuild.project.config").save_settings()
           end
 
