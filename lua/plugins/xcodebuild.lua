@@ -193,6 +193,39 @@ end
 -- build/run/test wait for a running refresh or start one if the stamp does not match.
 local REFRESH_TIMEOUT_MS = 180000
 local refresh_in_flight = false
+local last_refresh_error = nil
+
+-- xcodebuild.nvim never calls back when -showBuildSettings fails, so watch the job
+-- itself: on exit without a result, end the in-flight refresh and keep the reason.
+local function track_build_settings_job(opts)
+  local errors = {}
+  local orig_stderr, orig_exit = opts.on_stderr, opts.on_exit
+  opts = vim.tbl_extend("force", opts, {
+    on_stderr = function(job, data, event)
+      for _, line in ipairs(data or {}) do
+        if line:match("error:") or line:match("[Ff]ailed") or line:match("depends on") then
+          table.insert(errors, vim.trim(line))
+        end
+      end
+      if orig_stderr then
+        orig_stderr(job, data, event)
+      end
+    end,
+    on_exit = function(job, code, event)
+      if orig_exit then
+        orig_exit(job, code, event)
+      end
+      vim.defer_fn(function()
+        if refresh_in_flight then
+          refresh_in_flight = false
+          last_refresh_error = (#errors > 0 and table.concat(errors, "\n") or ("xcodebuild -showBuildSettings exited with code " .. code))
+          vim.notify("xcodebuild: build settings refresh failed:\n" .. last_refresh_error, vim.log.levels.ERROR)
+        end
+      end, 1500)
+    end,
+  })
+  return opts
+end
 
 local function pbxproj_mtime(settings)
   local xcodeproj = settings.xcodeproj or settings.projectFile
@@ -222,6 +255,7 @@ local function wrap_update_settings()
     local scheme, platform = settings.scheme, settings.platform
     local mtime = pbxproj_mtime(settings)
     refresh_in_flight = true
+    last_refresh_error = nil
 
     orig(opts, function(...)
       refresh_in_flight = false
@@ -282,6 +316,10 @@ local function ensure_fresh_settings(orig_select_scheme, next_action, attempt)
 
   if attempt > 1 then
     return abort("could not refresh build settings for '" .. tostring(settings.scheme) .. "'.")
+  end
+
+  if last_refresh_error and attempt == 1 then
+    vim.notify("xcodebuild: previous build settings refresh failed, retrying…", vim.log.levels.WARN)
   end
 
   require("xcodebuild.core.xcode").find_schemes(settings.xcodeproj, nil, function(schemes)
@@ -376,6 +414,9 @@ return {
           if (subcommand and DERIVEDDATA_SUBCOMMANDS[subcommand]) or has_flag then
             cmd = vim.list_extend(vim.deepcopy(cmd), { "-derivedDataPath", derived })
           end
+        end
+        if type(cmd) == "table" and cmd[1] == "xcodebuild" and vim.tbl_contains(cmd, "-showBuildSettings") and opts then
+          opts = track_build_settings_job(opts)
         end
         return orig_jobstart(cmd, opts)
       end
