@@ -194,6 +194,61 @@ end
 local REFRESH_TIMEOUT_MS = 180000
 local refresh_in_flight = false
 local last_refresh_error = nil
+local refresh_progress = nil
+
+local function refresh_progress_message()
+  local p = refresh_progress
+  local elapsed = math.floor(((vim.uv or vim.loop).now() - p.started) / 1000)
+  local msg = string.format("Reading build settings for '%s'… %ds", p.scheme, elapsed)
+  if p.waiting then
+    msg = msg .. " (" .. p.waiting .. " starts after)"
+  end
+  return msg
+end
+
+local function finish_refresh_progress(message)
+  local p = refresh_progress
+  if not p then
+    return
+  end
+  refresh_progress = nil
+  p.timer:stop()
+  p.timer:close()
+  p.handle.message = message
+  p.handle:finish()
+end
+
+local function start_refresh_progress(scheme)
+  finish_refresh_progress("Superseded")
+  local ok, progress = pcall(require, "fidget.progress")
+  if not ok then
+    return
+  end
+  local uv = vim.uv or vim.loop
+  local p = {
+    scheme = tostring(scheme),
+    started = uv.now(),
+    timer = uv.new_timer(),
+    handle = progress.handle.create({
+      title = "Build settings",
+      message = "Reading build settings for '" .. tostring(scheme) .. "'…",
+      lsp_client = { name = "xcodebuild.nvim" },
+    }),
+  }
+  refresh_progress = p
+  p.timer:start(1000, 1000, vim.schedule_wrap(function()
+    if refresh_progress == p then
+      p.handle.message = refresh_progress_message()
+    end
+  end))
+end
+
+local function mark_refresh_waiting(action_name)
+  if refresh_progress then
+    refresh_progress.waiting = action_name
+    refresh_progress.handle.message = refresh_progress_message()
+  end
+end
 
 -- xcodebuild.nvim never calls back when -showBuildSettings fails, so watch the job
 -- itself: on exit without a result, end the in-flight refresh and keep the reason.
@@ -218,6 +273,7 @@ local function track_build_settings_job(opts)
       vim.defer_fn(function()
         if refresh_in_flight then
           refresh_in_flight = false
+          finish_refresh_progress("Failed")
           last_refresh_error = (#errors > 0 and table.concat(errors, "\n") or ("xcodebuild -showBuildSettings exited with code " .. code))
           vim.notify("xcodebuild: build settings refresh failed:\n" .. last_refresh_error, vim.log.levels.ERROR)
         end
@@ -256,10 +312,12 @@ local function wrap_update_settings()
     local mtime = pbxproj_mtime(settings)
     refresh_in_flight = true
     last_refresh_error = nil
+    start_refresh_progress(scheme)
 
     orig(opts, function(...)
       refresh_in_flight = false
       local s = projectConfig.settings
+      finish_refresh_progress("Done: " .. tostring(s.productName) .. " (" .. tostring(s.bundleId) .. ")")
       local fetched = not (opts and opts.skipIfSamePlatform)
       if fetched and s.scheme == scheme and s.platform == platform and s.productName then
         s.pbxprojMtime = mtime
@@ -292,6 +350,8 @@ local function wait_for_refresh(on_done, on_timeout)
   end))
 end
 
+local pending_action_label = nil
+
 local function ensure_fresh_settings(orig_select_scheme, next_action, attempt)
   attempt = attempt or 1
   local projectConfig = require("xcodebuild.project.config")
@@ -302,7 +362,7 @@ local function ensure_fresh_settings(orig_select_scheme, next_action, attempt)
   end
 
   if refresh_in_flight then
-    vim.notify("xcodebuild: waiting for build settings refresh…", vim.log.levels.INFO)
+    mark_refresh_waiting(pending_action_label)
     return wait_for_refresh(function()
       ensure_fresh_settings(orig_select_scheme, next_action, attempt)
     end, function()
@@ -339,10 +399,10 @@ local function ensure_fresh_settings(orig_select_scheme, next_action, attempt)
         return
       end
 
-      vim.notify("xcodebuild: refreshing build settings for '" .. settings.scheme .. "'…", vim.log.levels.INFO)
       projectConfig.update_settings({}, function()
         require("xcodebuild.broadcasting.events").project_settings_updated(projectConfig.settings)
       end)
+      mark_refresh_waiting(pending_action_label)
       wait_for_refresh(function()
         ensure_fresh_settings(orig_select_scheme, next_action, attempt + 1)
       end, function()
@@ -374,6 +434,7 @@ local function wrap_actions_with_refresh()
     if type(orig) == "function" then
       actions[name] = function(...)
         local args = { ... }
+        pending_action_label = name:gsub("_", " "):gsub("^%l", string.upper)
         ensure_fresh_settings(orig_select_scheme, function()
           orig(unpack(args))
         end)
